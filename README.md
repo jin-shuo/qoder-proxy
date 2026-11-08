@@ -122,6 +122,17 @@ curl -s -H 'content-type: application/json' \
 | `QODER_PROXY_HOST` | `127.0.0.1` | 监听地址（默认仅本机） |
 | `QODER_PROXY_MODEL` | `Auto` | 客户端没指定 model 时用哪个 |
 | `QODER_PROXY_API_KEY` | 空 | 设了就要 `Authorization: Bearer <key>` |
+| `QODER_ACCESS_TOKEN` | 空 | 直接给一个 Personal Access Token，优先于其它来源 |
+| `QODER_ACCESS_TOKEN_FILE` | 空 | 从文件读 PAT（文件里只放 token 一行） |
+| `QODER_ACCOUNT_FILE` | 空 | 指向 Qoder 账号 JSON（`personalToken` / `accessToken` 字段），跳过自动扫描 |
+
+凭据按这个顺序找：`QODER_ACCESS_TOKEN` → `QODER_ACCESS_TOKEN_FILE` → `QODER_ACCOUNT_FILE`
+→ `./accounts/*.json` → `./vendor/qoder2api-hub-main/accounts/*.json` → `qodercli` 登录态。
+`/health` 的 `auth_source` 字段会显示实际用的是哪一条。
+
+> ⚠️ 账号 JSON 里的 `accessToken`（`dt-` 开头）是**桌面客户端的 OAuth token**，
+> 官方 SDK 不接受，会返回 `The provided access token was rejected by the API`。
+> 要用 `personalToken`（Qoder 设置页生成的 Personal Access Token），或者重新登录。
 
 ---
 
@@ -207,6 +218,16 @@ DSH_PROFILE=web DSH_HOME=/path/to/.dsh node install-dsh-plugin.mjs
 
 **模型列表有，但请求 502**
 → 反代进程没起，或者 Qoder 凭据过期。看反代 stderr 里的具体报错。
+
+**`The provided access token was rejected by the API`**
+→ 传给 SDK 的 token 类型不对。官方 SDK 只认 **Personal Access Token**，
+  不认桌面客户端的 OAuth token（`dt-` 开头）——两者长得像但完全不是一回事。
+  解决：`npm run setup` 重新设备码登录，或用 `QODER_ACCESS_TOKEN` 塞一个真正的 PAT。
+
+**以前能用，某天开始起不来 / 进程反复重启**
+→ 系统凭据管理器里的 `qoder-cli-cn-oauth` 被清掉了（换用户、重装系统、清凭据、
+  安全软件清理都会发生）。凭据是**丢在操作系统里**的，不在仓库里，所以重新登录一次即可，
+  不需要改代码。先看 `/health` 的 `auth_source` 确认它现在找的是哪条路。
 
 **积分没变 / 一直是 0**
 → 检查 `qoder_credits` 字段是否非零。免费额度用尽时 Qoder 会返回错误，检查 stderr。

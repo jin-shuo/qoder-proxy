@@ -35,7 +35,7 @@
     "dev:usage": "node dev/t5-usage.mjs"
   },
   "dependencies": {
-    "@qodercn-ai/qodercn-agent-sdk": "^1.0.53"
+    "@qodercn-ai/qodercn-agent-sdk": "^1.0.59"
   },
   "repository": {
     "type": "git",

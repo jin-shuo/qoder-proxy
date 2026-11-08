@@ -13,12 +13,17 @@
  */
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { query, qodercliAuth } from '@qodercn-ai/qodercn-agent-sdk';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { accessToken, query, qodercliAuth } from '@qodercn-ai/qodercn-agent-sdk';
 
 const PORT = Number(process.env.QODER_PROXY_PORT || 8317);
 const HOST = process.env.QODER_PROXY_HOST || '127.0.0.1';
 const DEFAULT_MODEL = process.env.QODER_PROXY_MODEL || 'Auto';
 const API_KEY = process.env.QODER_PROXY_API_KEY || '';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
 
 /** Models the Qoder CN backend offers (id -> human label). */
 const MODELS = [
@@ -210,6 +215,89 @@ function usagePayload({ usage, promptText, text, reasoning, credits }) {
   };
 }
 
+// ---------------------------------------------------------------- auth
+
+/**
+ * Resolve the Qoder credential in priority order:
+ *   1. QODER_ACCESS_TOKEN / QODER_ACCESS_TOKEN_FILE — explicit operator input.
+ *   2. A Qoder account JSON (the shape `qoder2api-hub` / Qoder desktop keep):
+ *      `{ accessToken, refreshToken, expiresAt }`. Search order: QODER_ACCOUNT_FILE,
+ *      then ./accounts/*.json, then ./vendor/qoder2api-hub-main/accounts/*.json.
+ *   3. `qodercliAuth()` — the local `qodercli login` state (official path).
+ *
+ * Rationale: the device-code login writes into the system credential store,
+ * which is easy to lose (OS reinstall, credential purge, different user). Reusing
+ * an access token already on disk keeps the proxy self-healing without a browser.
+ */
+let AUTH_SOURCE = 'qodercli (login state)';
+let AUTH_WARN = null;
+
+function tokenFromAccountFile(file) {
+  try {
+    const j = JSON.parse(readFileSync(file, 'utf8'));
+    // Qoder keeps two flavours: `personalToken` (a personal access token, what
+    // the SDK documents) and `accessToken` (the desktop client's OAuth token,
+    // `dt-` prefix). Prefer the PAT; fall back to the OAuth token so machines
+    // that only have the desktop login still have a chance.
+    const tok = j.personalToken || j.personal_token || j.accessToken || j.access_token;
+    if (!tok || typeof tok !== 'string') return null;
+    const exp = Number(j.expiresAt || j.expires_at || 0);
+    // expiresAt is seconds in Qoder account files; tolerate ms.
+    const expMs = exp > 1e12 ? exp : exp * 1000;
+    if (expMs && expMs < Date.now()) return { token: tok, expired: true };
+    return { token: tok, expired: false };
+  } catch {
+    return null;
+  }
+}
+
+function resolveAuth() {
+  // 1a. raw token in env
+  const envTok = process.env.QODER_ACCESS_TOKEN;
+  if (envTok && envTok.trim()) {
+    AUTH_SOURCE = 'QODER_ACCESS_TOKEN (env)';
+    return accessToken(envTok.trim());
+  }
+  // 1b. token file in env
+  const envFile = process.env.QODER_ACCESS_TOKEN_FILE;
+  if (envFile && existsSync(envFile)) {
+    const raw = readFileSync(envFile, 'utf8').trim();
+    if (raw) {
+      AUTH_SOURCE = `token file (${envFile})`;
+      return accessToken(raw);
+    }
+  }
+  // 2. Qoder account JSON on disk
+  const candidates = [];
+  if (process.env.QODER_ACCOUNT_FILE) candidates.push(process.env.QODER_ACCOUNT_FILE);
+  else {
+    for (const dir of [
+      join(HERE, 'accounts'),
+      join(HERE, 'vendor', 'qoder2api-hub-main', 'accounts'),
+    ]) {
+      try {
+        if (!existsSync(dir)) continue;
+        for (const f of readdirSync(dir)) {
+          if (f.endsWith('.json')) candidates.push(join(dir, f));
+        }
+      } catch {}
+    }
+  }
+  for (const file of candidates) {
+    const got = tokenFromAccountFile(file);
+    if (!got) continue;
+    if (got.expired) {
+      AUTH_WARN = `credential expired: ${file}`;
+      continue;
+    }
+    AUTH_SOURCE = `account file (${file})`;
+    return accessToken(got.token);
+  }
+  // 3. official login state
+  AUTH_SOURCE = 'qodercli (login state)';
+  return qodercliAuth();
+}
+
 // ---------------------------------------------------------------- qoder call
 
 /**
@@ -218,7 +306,7 @@ function usagePayload({ usage, promptText, text, reasoning, credits }) {
  */
 async function runQoder({ prompt, system, model, signal, onDelta }) {
   const options = {
-    auth: qodercliAuth(),
+    auth: resolveAuth(),
     permissionMode: 'bypassPermissions',
     allowedTools: [],
     maxTurns: 1,
@@ -227,7 +315,19 @@ async function runQoder({ prompt, system, model, signal, onDelta }) {
     includePartialMessages: Boolean(onDelta),
     model,
   };
-  if (system) options.systemPrompt = system;
+  // The backend is an agent SDK. When the incoming system prompt advertises
+  // tools, the model answers with a tool call — and that call can never
+  // complete under `maxTurns: 1`, so the SDK fails the whole query with
+  // "Reached maximum number of turns (1)" and no text is produced.
+  // DSH drives the tool loop itself and sends no tool definitions to this
+  // proxy, so every completion must stay a plain single-turn answer.
+  const NO_TOOL_GUARD = [
+    'This session provides NO tools.',
+    'Never emit tool calls, function calls, or pseudo-tool syntax.',
+    'Always answer directly in plain text.',
+    '本会话没有可用工具：禁止输出工具调用或函数调用，请直接用纯文本回答。',
+  ].join(' ');
+  options.systemPrompt = system ? `${system}\n\n${NO_TOOL_GUARD}` : NO_TOOL_GUARD;
 
   const q = query({ prompt, options });
   const abort = () => { try { q.close(); } catch {} };
@@ -477,7 +577,14 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/health' || url.pathname === '/') {
-    return sendJson(res, 200, { status: 'ok', service: 'qoder-proxy', models: MODELS.length, default_model: DEFAULT_MODEL });
+    return sendJson(res, 200, {
+      status: 'ok',
+      service: 'qoder-proxy',
+      models: MODELS.length,
+      default_model: DEFAULT_MODEL,
+      auth_source: AUTH_SOURCE,
+      ...(AUTH_WARN ? { auth_warning: AUTH_WARN } : {}),
+    });
   }
 
   // Optional bearer check — off unless QODER_PROXY_API_KEY is set.
@@ -504,9 +611,15 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
+  // Probe once so /health can report the credential source before the first request.
+  try { resolveAuth(); } catch (e) { AUTH_WARN = `auth probe failed: ${e.message}`; }
   log(`listening on http://${HOST}:${PORT}`);
   log(`default model: ${DEFAULT_MODEL} | ${MODELS.length} models available`);
-  log(`auth: qodercli login state${API_KEY ? ' + bearer key required' : ''}`);
+  log(`auth: ${AUTH_SOURCE}${API_KEY ? ' + bearer key required' : ''}`);
+  if (AUTH_WARN) log(`auth warning: ${AUTH_WARN}`);
+  if (AUTH_SOURCE.startsWith('qodercli')) {
+    log('hint: no token found on disk. Run `npm run setup` (device-code login) or set QODER_ACCESS_TOKEN.');
+  }
 });
 
 for (const sig of ['SIGINT', 'SIGTERM']) {
